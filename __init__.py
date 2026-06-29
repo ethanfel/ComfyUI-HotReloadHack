@@ -3,13 +3,14 @@
 
 import os
 import sys
+import ast
 import time
 import atexit
 import hashlib
 import logging
-import requests
 import threading
 import importlib
+import importlib.util
 import asyncio
 import inspect
 from collections import defaultdict
@@ -26,8 +27,17 @@ from comfy_execution import caching
 # === GLOBALS ===
 # ==============================================================================
 
-RELOADED_CLASS_TYPES: dict = {}  # Stores types of classes that have been reloaded.
+# Set of class_types whose code was reloaded and whose cached results must be
+# invalidated on the next Comfy execution that uses them.
+RELOADED_CLASS_TYPES: set[str] = set()
 CUSTOM_NODE_ROOT: list[str] = folder_paths.folder_names_and_paths["custom_nodes"][0]  # Custom Node root directory list.
+
+# Lock + state guarding RELOADED_CLASS_TYPES and the per-prompt invalidation
+# bookkeeping. RELOADED_CLASS_TYPES is mutated from the watchdog thread (during
+# reload) and read/cleared from the main event loop (during cache set_prompt),
+# so all access goes through this lock.
+_invalidation_lock: threading.Lock = threading.Lock()
+_invalidation_state: dict = {"dynprompt_id": None, "busted": set()}
 
 # Set of modules to exclude from reloading.
 EXCLUDE_MODULES: set[str] = {'ComfyUI-Manager', 'ComfyUI-HotReloadHack', 'rgthree-comfy'}
@@ -39,6 +49,10 @@ HOTRELOAD_OBSERVE_ONLY: set[str] = set(x for x in os.getenv("HOTRELOAD_OBSERVE_O
 
 # File extensions to watch for changes.
 HOTRELOAD_EXTENSIONS: set[str] = set(x.strip() for x in os.getenv("HOTRELOAD_EXTENSIONS", '.py,.json,.yaml').split(',') if x)
+
+# Whether to use the file dependency graph to narrow which node types re-run.
+# When disabled, every node in a changed repo re-runs (legacy behaviour).
+HOTRELOAD_DEPGRAPH: bool = os.getenv("HOTRELOAD_DEPGRAPH", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Time to wait before reloading after detecting a file change, default is 1.0 second.
 try:
@@ -107,11 +121,11 @@ def is_hidden_file(file_path: str) -> bool:
 
     return False
 
-def dfs(item_list: list, searches: set) -> bool:
+def dfs(item_list, searches: set) -> bool:
     """
-    Performs a depth-first search to find items in a list.
+    Performs a depth-first search to find items in a (possibly nested) container.
 
-    :param item_list: The list of items to search through.
+    :param item_list: The container to search through.
     :param searches: The set of search items to look for.
     :return: True if any search item is found, False otherwise.
     """
@@ -121,6 +135,115 @@ def dfs(item_list: list, searches: set) -> bool:
         elif item in searches:
             return True
     return False
+
+# ==============================================================================
+# === FILE DEPENDENCY GRAPH ===
+# ==============================================================================
+# Maps changed source files to the node class_types they affect, so that only
+# the nodes whose code actually changed (or that import changed code) re-run,
+# instead of every node in the repository.
+
+def _norm(path: str) -> str:
+    """Normalise a path for reliable comparison (resolve symlinks + case)."""
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except Exception:
+        return os.path.normcase(os.path.abspath(path))
+
+def _source_file(cls) -> str:
+    """Return the normalised source file that defines a class, or None."""
+    try:
+        src = inspect.getsourcefile(cls) or inspect.getfile(cls)
+        return _norm(src) if src else None
+    except Exception:
+        return None
+
+def _iter_py_files(root: str):
+    """Yield every ``.py`` file under ``root`` (skipping hidden directories)."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        for fn in filenames:
+            if fn.endswith('.py'):
+                yield os.path.join(dirpath, fn)
+
+def _module_file_candidates(base_dir: str, parts: list[str]) -> list[str]:
+    """Candidate files a dotted module path could resolve to (module or package)."""
+    p = os.path.join(base_dir, *parts) if parts else base_dir
+    return [p + '.py', os.path.join(p, '__init__.py')]
+
+def _resolve_import(repo_dir: str, top_pkg: str, current_file: str, node) -> list[str]:
+    """
+    Resolve a single ``import``/``from ... import`` AST node to repo-local files.
+
+    Handles relative imports (the common, reliable case) and best-effort
+    absolute imports that reference the repository's top-level package name.
+    Only files that actually exist inside the repo are returned.
+    """
+    candidates: list[str] = []
+
+    if isinstance(node, ast.ImportFrom):
+        if node.level and node.level > 0:
+            # Relative import: walk up `level - 1` directories from the file.
+            base = os.path.dirname(current_file)
+            for _ in range(node.level - 1):
+                base = os.path.dirname(base)
+            mod_parts = node.module.split('.') if node.module else []
+            candidates.extend(_module_file_candidates(base, mod_parts))
+            # `from .pkg import name` -> name may itself be a submodule.
+            sub_base = os.path.join(base, *mod_parts) if mod_parts else base
+            for alias in node.names:
+                if alias.name != '*':
+                    candidates.extend(_module_file_candidates(sub_base, [alias.name]))
+        elif node.module:
+            parts = node.module.split('.')
+            if parts and parts[0] == top_pkg:
+                candidates.extend(_module_file_candidates(repo_dir, parts[1:]))
+                sub_base = os.path.join(repo_dir, *parts[1:]) if parts[1:] else repo_dir
+                for alias in node.names:
+                    if alias.name != '*':
+                        candidates.extend(_module_file_candidates(sub_base, [alias.name]))
+    elif isinstance(node, ast.Import):
+        for alias in node.names:
+            parts = alias.name.split('.')
+            if parts and parts[0] == top_pkg:
+                candidates.extend(_module_file_candidates(repo_dir, parts[1:]))
+
+    return [c for c in candidates if os.path.isfile(c)]
+
+def build_reverse_import_graph(repo_dir: str) -> dict:
+    """
+    Build a reverse import graph for a repository.
+
+    :return: ``{imported_file -> {files that import it}}`` with normalised paths.
+    """
+    repo_dir = os.path.realpath(repo_dir)
+    top_pkg = os.path.basename(repo_dir)
+    reverse: defaultdict[str, set] = defaultdict(set)
+    for current in _iter_py_files(repo_dir):
+        try:
+            with open(current, 'r', encoding='utf-8') as f:
+                tree = ast.parse(f.read(), filename=current)
+        except Exception:
+            # Unparseable file (e.g. mid-edit syntax error); skip its edges.
+            continue
+        importer = _norm(current)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for target in _resolve_import(repo_dir, top_pkg, current, node):
+                    reverse[_norm(target)].add(importer)
+    return reverse
+
+def _transitive_importers(changed_file: str, reverse: dict) -> set:
+    """Every file that imports ``changed_file`` directly or transitively."""
+    seen: set = set()
+    stack = [changed_file]
+    while stack:
+        current = stack.pop()
+        for importer in reverse.get(current, ()):  # type: ignore[union-attr]
+            if importer not in seen:
+                seen.add(importer)
+                stack.append(importer)
+    return seen
 
 # ==============================================================================
 # === CLASS DEFINITION ===
@@ -140,31 +263,79 @@ class DebouncedHotReloader(FileSystemEventHandler):
         self.__reload_timers: dict[str, threading.Timer] = {}
         self.__hashes: dict[str, str] = {}
         self.__mtimes: dict[str, float] = {}
+        self.__pending_files: defaultdict[str, set] = defaultdict(set)
         self.__lock: threading.Lock = threading.Lock()
 
-    async def __reload(self, module_name: str) -> web.Response:
+    def _select_impacted_types(self, module_name: str, module_dir: str, is_single_file: bool,
+                               changed_files: set, repo_types: list, type_to_file: dict) -> set:
         """
-        Reloads all relevant modules and clears caches.
+        Decide which node ``class_type``s should be invalidated for this reload.
+
+        Uses the file dependency graph to narrow the set to only the nodes whose
+        defining file changed (or that transitively import a changed file). Falls
+        back to the whole repository whenever the change can't be analysed safely,
+        so it never invalidates *less* than the legacy behaviour.
+        """
+        all_types = set(repo_types)
+        if not HOTRELOAD_DEPGRAPH or not changed_files or is_single_file:
+            return all_types
+        # Only python changes can be reasoned about via the import graph.
+        if any(not str(c).endswith('.py') for c in changed_files):
+            return all_types
+
+        try:
+            reverse = build_reverse_import_graph(module_dir)
+        except Exception:
+            logging.exception("[ComfyUI-HotReloadHack] dependency graph build failed; reloading whole repo")
+            return all_types
+
+        impacted: set = set()
+        for changed in changed_files:
+            changed_norm = _norm(changed)
+            defined = {ct for ct, src in type_to_file.items() if src == changed_norm}
+            importers = _transitive_importers(changed_norm, reverse)
+            importer_types = {ct for ct, src in type_to_file.items() if src in importers}
+            if not defined and not importers:
+                # Changed file maps to no node and nothing imports it that we can
+                # see -> be conservative and reload the whole repo.
+                logging.info(f"[ComfyUI-HotReloadHack] {os.path.basename(str(changed))} not mapped to a node; "
+                             f"reloading all of {module_name}")
+                return all_types
+            impacted |= defined | importer_types
+
+        impacted &= all_types
+        if not impacted:
+            return all_types
+        if impacted != all_types:
+            logging.info(f"[ComfyUI-HotReloadHack] {module_name}: dependency graph narrowed reload to "
+                         f"{len(impacted)}/{len(all_types)} node type(s)")
+        return impacted
+
+    async def __reload(self, module_name: str, changed_files: set = None) -> web.Response:
+        """
+        Reloads all relevant modules and marks affected node types for cache invalidation.
 
         :param module_name: The name of the module to reload.
+        :param changed_files: The set of files that changed (used for the dependency graph).
         :return: A web response indicating success or failure.
         """
         with self.__lock:
+            # Match the package and its submodules precisely; a plain substring
+            # match would also evict unrelated repos (e.g. "Foo" vs "Foo-Extra").
             reload_modules: list[str] = [
-                mod_name for mod_name in sys.modules.keys()
-                if module_name in mod_name and mod_name != module_name
+                mod_name for mod_name in list(sys.modules.keys())
+                if mod_name == module_name or mod_name.startswith(module_name + ".")
             ]
 
-            # Unload dependent modules first
+            # Unload the module and its submodules, keeping a snapshot so we can
+            # restore a working state if the fresh import fails.
+            removed: dict[str, object] = {}
             for reload_mod in reload_modules:
-                del sys.modules[reload_mod]
-
-            # Unload the main module
-            if module_name in sys.modules:
-                del sys.modules[module_name]
+                removed[reload_mod] = sys.modules.pop(reload_mod, None)
 
             module_dir: str = os.path.join(CUSTOM_NODE_ROOT[0], module_name)
-            if os.path.isfile(module_dir):
+            is_single_file: bool = os.path.isfile(module_dir)
+            if is_single_file:
                 # Single-file custom node (e.g. trainlatent2rgb.py)
                 module_path_init = module_dir
             else:
@@ -173,13 +344,19 @@ class DebouncedHotReloader(FileSystemEventHandler):
             spec = importlib.util.spec_from_file_location(module_name, module_path_init)
             module = importlib.util.module_from_spec(spec)
 
+            repo_types: list[str] = []      # every class_type defined by the repo
+            type_to_file: dict[str, str] = {}  # class_type -> normalised source file
+
             try:
                 sys.modules[module_name] = module
                 spec.loader.exec_module(module)
                 # V1 node definition
                 if hasattr(module, 'NODE_CLASS_MAPPINGS') and module.NODE_CLASS_MAPPINGS is not None:
-                    for key in module.NODE_CLASS_MAPPINGS.keys():
-                        RELOADED_CLASS_TYPES[key] = 3
+                    for key, cls in module.NODE_CLASS_MAPPINGS.items():
+                        repo_types.append(key)
+                        src = _source_file(cls)
+                        if src:
+                            type_to_file[key] = src
                 # V3 Extension Definition
                 elif hasattr(module, 'comfy_entrypoint'):
                     entrypoint = getattr(module, 'comfy_entrypoint')
@@ -191,24 +368,32 @@ class DebouncedHotReloader(FileSystemEventHandler):
                         node_list = await extension.get_node_list()
                         for node_cls in node_list:
                             schema = node_cls.GET_SCHEMA()
-                            RELOADED_CLASS_TYPES[schema.node_id] = 3
+                            repo_types.append(schema.node_id)
+                            src = _source_file(node_cls)
+                            if src:
+                                type_to_file[schema.node_id] = src
                 else:
                     logging.warning(f"Module {module_name} has neither NODE_CLASS_MAPPINGS nor comfy_entrypoint; cache invalidation skipped.")
             except Exception as e:
                 logging.error(f"Failed to reload module {module_name}: {e}")
+                # Restore the previously working modules so the repo keeps running.
+                sys.modules.pop(module_name, None)
+                for name, mod in removed.items():
+                    if mod is not None:
+                        sys.modules[name] = mod
                 return web.Response(text='FAILED')
 
-            module_path: str = os.path.join(CUSTOM_NODE_ROOT[0], module_name)
-            await load_custom_node(module_path)
+            impacted = self._select_impacted_types(
+                module_name, module_dir, is_single_file, changed_files or set(),
+                repo_types, type_to_file)
+            with _invalidation_lock:
+                RELOADED_CLASS_TYPES.update(impacted)
+
+            await load_custom_node(module_dir)
             return web.Response(text='OK')
 
-    def on_modified(self, event):
-        """Handles file modification events."""
-        if event.is_directory:
-            return
-
-        file_path: str = event.src_path
-
+    def _process(self, file_path: str):
+        """Filter a changed file and, if relevant, schedule a debounced reload."""
         # Filter out temporary files created by editors (VS Code, etc.)
         file_name: str = os.path.basename(file_path)
         if file_name.startswith('.') or file_name.endswith(('.tmp', '.swp', '~')) or file_name.startswith('~'):
@@ -253,7 +438,29 @@ class DebouncedHotReloader(FileSystemEventHandler):
 
         self.__mtimes[file_path] = current_mtime
         self.__hashes[file_path] = current_hash
+        with self.__lock:
+            self.__pending_files[root_dir].add(file_path)
         self.schedule_reload(root_dir)
+
+    def on_modified(self, event):
+        """Handles file modification events."""
+        if event.is_directory:
+            return
+        self._process(event.src_path)
+
+    def on_created(self, event):
+        """Handles file creation events (new files, new repos)."""
+        if event.is_directory:
+            return
+        self._process(event.src_path)
+
+    def on_moved(self, event):
+        """Handles file move/rename events (e.g. editor atomic saves)."""
+        if event.is_directory:
+            return
+        # Atomic saves write a temp file then rename it onto the target; the
+        # final content lives at dest_path, which on_modified never sees.
+        self._process(event.dest_path)
 
     def schedule_reload(self, module_name: str):
         """
@@ -282,17 +489,43 @@ class DebouncedHotReloader(FileSystemEventHandler):
         with self.__lock:
             if self.__last_modified[module_name] != scheduled_time:
                 return
+            changed_files = self.__pending_files.pop(module_name, set())
 
         try:
-            response = asyncio.run(self.__reload(module_name))
+            response = _run_reload(self.__reload(module_name, changed_files))
             if response.text == 'OK':
                 logging.info(f'[ComfyUI-HotReloadHack] Reloaded module {module_name}')
             else:
                 logging.warning(f'[ComfyUI-HotReloadHack] Failed to reload module {module_name}')
-        except requests.RequestException as e:
-            logging.error(f"Error calling reload for module {module_name}: {e}")
         except Exception as e:
             logging.exception(f"[ComfyUI-HotReloadHack] {e}")
+
+def _get_server_loop():
+    """Return the running ComfyUI server event loop, if available."""
+    try:
+        import server
+        instance = getattr(server.PromptServer, 'instance', None)
+        loop = getattr(instance, 'loop', None) if instance is not None else None
+        if loop is not None and loop.is_running():
+            return loop
+    except Exception:
+        pass
+    return None
+
+def _run_reload(coro):
+    """
+    Run a reload coroutine.
+
+    Prefer scheduling onto the running server event loop so the reload is
+    serialised with prompt execution (avoids mutating sys.modules / the node
+    registry while a prompt is mid-flight). Fall back to a private loop when the
+    server loop isn't available (e.g. during startup).
+    """
+    loop = _get_server_loop()
+    if loop is not None:
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        return future.result(timeout=300)
+    return asyncio.run(coro)
 
 class HotReloaderService:
     """Service to manage the hot reloading of modules."""
@@ -322,47 +555,86 @@ class HotReloaderService:
 # === MONKEY PATCHING ===
 # ==============================================================================
 
+def _bust_cache(cache, dynprompt):
+    """
+    Invalidate cache entries for reloaded node types on a single cache instance.
+
+    Invalidation is keyed on the dynprompt identity so that each reloaded type
+    busts exactly the first prompt that actually uses it (across every cache in
+    that prompt) and is then dropped. This replaces the old fixed countdown,
+    which assumed a specific number of caches and caused reloaded nodes to
+    re-execute on two consecutive prompts.
+    """
+    with _invalidation_lock:
+        dpid = id(dynprompt)
+        if dpid != _invalidation_state["dynprompt_id"]:
+            # A new prompt arrived: finalise the types busted by the previous one.
+            for class_type in _invalidation_state["busted"]:
+                RELOADED_CLASS_TYPES.discard(class_type)
+            _invalidation_state["busted"].clear()
+            _invalidation_state["dynprompt_id"] = dpid
+
+        if not RELOADED_CLASS_TYPES:
+            return
+
+        cache_key_set = getattr(cache, 'cache_key_set', None)
+        if cache_key_set is None:
+            return
+
+        found_keys = [key for key, item_list in list(cache_key_set.keys.items())
+                      if dfs(item_list, RELOADED_CLASS_TYPES)]
+
+        for key in found_keys:
+            # subcache_keys stores (node_id, class_type) for both key classes.
+            sub = cache_key_set.subcache_keys.get(key)
+            class_type = sub[1] if isinstance(sub, (tuple, list)) and len(sub) >= 2 else None
+            data_key = cache_key_set.get_data_key(key)
+            if data_key is not None and data_key in cache.cache:
+                del cache.cache[data_key]
+            if class_type is not None:
+                _invalidation_state["busted"].add(class_type)
+
 def monkeypatch():
     """Apply necessary monkey patches for hot reloading."""
 
-    original_set_prompt = caching.BasicCache.set_prompt
+    def make_set_prompt(original):
+        if inspect.iscoroutinefunction(original):
+            async def set_prompt(self, dynprompt, node_ids, is_changed_cache):
+                try:
+                    _bust_cache(self, dynprompt)
+                except Exception:
+                    logging.exception("[ComfyUI-HotReloadHack] cache invalidation failed")
+                return await original(self, dynprompt, node_ids, is_changed_cache)
+        else:
+            def set_prompt(self, dynprompt, node_ids, is_changed_cache):
+                try:
+                    _bust_cache(self, dynprompt)
+                except Exception:
+                    logging.exception("[ComfyUI-HotReloadHack] cache invalidation failed")
+                return original(self, dynprompt, node_ids, is_changed_cache)
+        return set_prompt
 
-    def set_prompt(self, dynprompt, node_ids, is_changed_cache):
-        """
-        Custom set_prompt function to handle cache clearing for hot reloading.
+    # Patch every cache class that can back the gatekeeping "outputs" cache so
+    # hot reload works under classic, LRU and the (default) RAM-pressure caches.
+    # HierarchicalCache inherits set_prompt from BasicCache; LRUCache overrides
+    # it and RAMPressureCache inherits the LRUCache version. We deliberately do
+    # NOT patch BasicCache itself (that would double-invalidate via super()).
+    targets = []
+    if hasattr(caching, 'HierarchicalCache'):
+        targets.append((caching.HierarchicalCache, caching.BasicCache.set_prompt))
+    if hasattr(caching, 'LRUCache'):
+        targets.append((caching.LRUCache, caching.LRUCache.set_prompt))
 
-        :param dynprompt: Dynamic prompt to set.
-        :param node_ids: Node IDs to process.
-        :param is_changed_cache: Boolean flag indicating if cache has changed.
-        """
-        if not hasattr(self, 'cache_key_set'):
-            RELOADED_CLASS_TYPES.clear()
-            return original_set_prompt(self, dynprompt, node_ids, is_changed_cache)
-
-        found_keys = []
-        for key, item_list in self.cache_key_set.keys.items():
-            if dfs(item_list, RELOADED_CLASS_TYPES):
-                found_keys.append(key)
-
-        if len(found_keys):
-            for value_key in list(RELOADED_CLASS_TYPES.keys()):
-                RELOADED_CLASS_TYPES[value_key] -= 1
-                if RELOADED_CLASS_TYPES[value_key] == 0:
-                    del RELOADED_CLASS_TYPES[value_key]
-
-        for key in found_keys:
-            cache_key = self.cache_key_set.get_data_key(key)
-            if cache_key and cache_key in self.cache:
-                del self.cache[cache_key]
-                del self.cache_key_set.keys[key]
-                del self.cache_key_set.subcache_keys[key]
-        return original_set_prompt(self, dynprompt, node_ids, is_changed_cache)
-
-    caching.HierarchicalCache.set_prompt = set_prompt
+    for cls, original in targets:
+        if getattr(cls.set_prompt, '_hotreload_patched', False):
+            continue
+        patched = make_set_prompt(original)
+        patched._hotreload_patched = True
+        cls.set_prompt = patched
 
 def setup():
     """Sets up the hot reload system."""
-    logging.info("[ComfyUI-HotReloadHack] Monkey patching comfy_execution.caching.BasicCache")
+    logging.info("[ComfyUI-HotReloadHack] Monkey patching comfy_execution.caching cache classes")
     monkeypatch()
     logging.info("[ComfyUI-HotReloadHack] Starting Hot Reloader")
     hot_reloader_service = HotReloaderService(delay=DEBOUNCE_TIME)
